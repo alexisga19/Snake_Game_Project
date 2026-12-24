@@ -1,4 +1,4 @@
-"""Servidor para el juego Snake Battle Royale en red local (LAN).
+"""Servidor autoritativo para Snake Arena en una red local (LAN).
 
 Este módulo gestiona el estado global del juego, incluyendo la posición de los
 jugadores, las frutas y el estado general de la partida. La comunicación
@@ -13,13 +13,14 @@ import random
 import time
 
 # -- CONFIGURACIÓN DEL SERVIDOR --
-HOST = "148.220.208.145"  # La dirección IP donde el servidor escucha.
+HOST = "0.0.0.0"          # Escucha en todas las interfaces para aceptar clientes de la LAN.
 PORT = 5555               # El puerto de conexión para los clientes.
 
 # -- CONFIGURACIÓN DEL JUEGO --
 WIDTH, HEIGHT = 600, 400
 GRID_SIZE = 20
 INITIAL_SNAKE_LENGTH = 9  # Longitud inicial de las serpientes.
+MIN_PLAYERS = 2
 
 FRUIT_TYPES = [
     {"type": "red", "color": (220, 50, 50), "grow": 2},
@@ -49,38 +50,79 @@ def broadcast_state():
     Prepara un mensaje JSON con el `game_state` y lo transmite a cada cliente
     en la lista `clients`. Gestiona la desconexión de clientes si el envío falla.
     """
-    state_message = {"type": "state", "state": game_state}
-    message = (json.dumps(state_message) + "\n").encode("utf-8")
-
     with lock:
-        disconnected_clients = []
-        for client_socket in clients:
-            try:
-                client_socket.sendall(message)
-            except (ConnectionResetError, BrokenPipeError):
-                disconnected_clients.append(client_socket)
+        # Serializar dentro del lock evita copiar el estado mientras otro hilo lo modifica.
+        message = (json.dumps({"type": "state", "state": game_state}) + "\n").encode("utf-8")
+        clients_snapshot = clients[:]
 
-        for client_socket in disconnected_clients:
-            if client_socket in clients:
-                clients.remove(client_socket)
+    # No mantener el lock del juego durante I/O: un cliente lento no pausa la partida.
+    disconnected_clients = []
+    for client_socket in clients_snapshot:
+        try:
+            client_socket.sendall(message)
+        except OSError:
+            disconnected_clients.append(client_socket)
+
+    if disconnected_clients:
+        with lock:
+            for client_socket in disconnected_clients:
+                if client_socket in clients:
+                    clients.remove(client_socket)
+
+
+def spawn_player_body():
+    """Busca una posición inicial válida y libre para toda la serpiente."""
+    occupied = {
+        tuple(segment)
+        for player in game_state["players"].values()
+        for segment in player["body"]
+    }
+    candidates = []
+    x_cells = WIDTH // GRID_SIZE
+    y_cells = HEIGHT // GRID_SIZE
+    # La cabeza se coloca a la derecha para que los segmentos iniciales no salgan del tablero.
+    for y in range(y_cells):
+        for head_x in range(INITIAL_SNAKE_LENGTH - 1, x_cells):
+            body = [
+                [(head_x - offset) * GRID_SIZE, y * GRID_SIZE]
+                for offset in range(INITIAL_SNAKE_LENGTH)
+            ]
+            if not any(tuple(segment) in occupied for segment in body):
+                candidates.append(body)
+    return random.choice(candidates) if candidates else None
 
 
 def spawn_fruit():
-    """Genera una nueva fruta en una posición aleatoria de la cuadrícula.
+    """Genera una fruta en una celda libre, evitando serpientes y otras frutas."""
+    occupied = {
+        tuple(segment)
+        for player in game_state["players"].values()
+        for segment in player["body"]
+    }
+    occupied.update((fruit["x"], fruit["y"]) for fruit in game_state["fruits"])
+    free_cells = [
+        (x, y)
+        for x in range(0, WIDTH, GRID_SIZE)
+        for y in range(0, HEIGHT, GRID_SIZE)
+        if (x, y) not in occupied
+    ]
+    if not free_cells:
+        return None
 
-    Returns:
-        dict: Un diccionario con los atributos de la nueva fruta (posición,
-              tipo, color y valor de crecimiento).
-    """
-    x_cells = WIDTH // GRID_SIZE
-    y_cells = HEIGHT // GRID_SIZE
-    fx = random.randint(0, x_cells - 1) * GRID_SIZE
-    fy = random.randint(0, y_cells - 1) * GRID_SIZE
+    fx, fy = random.choice(free_cells)
     fruit_type = random.choice(FRUIT_TYPES)
     return {
         "x": fx, "y": fy, "type": fruit_type["type"],
         "color": fruit_type["color"], "grow": fruit_type["grow"]
     }
+
+
+def can_start_game():
+    """Indica si la sala está esperando y reúne el mínimo de jugadores vivos."""
+    return (
+        game_state["status"] == "waiting"
+        and sum(1 for player in game_state["players"].values() if player["alive"]) >= MIN_PLAYERS
+    )
 
 
 def handle_client(conn, addr):
@@ -95,21 +137,26 @@ def handle_client(conn, addr):
 
     try:
         with lock:
-            player_count += 1
-            player_id = player_count
-            color = (random.randint(50, 255), random.randint(50, 255), random.randint(50, 255))
-            sx = random.randint(0, (WIDTH // GRID_SIZE) - 1) * GRID_SIZE
-            sy = random.randint(0, (HEIGHT // GRID_SIZE) - 1) * GRID_SIZE
-            body = [[sx - i * GRID_SIZE, sy] for i in range(INITIAL_SNAKE_LENGTH)]
+            body = spawn_player_body()
+            if body is not None:
+                player_count += 1
+                player_id = player_count
+                color = (random.randint(50, 255), random.randint(50, 255), random.randint(50, 255))
+                game_state["players"][player_id] = {
+                    "id": player_id,
+                    "body": body,
+                    "dir": "RIGHT",
+                    "color": color,
+                    "alive": True,
+                }
+                game_state["num_players"] = len(game_state["players"])
 
-            game_state["players"][player_id] = {
-                "id": player_id,
-                "body": body,
-                "dir": "RIGHT",
-                "color": color,
-                "alive": True,
-            }
-            game_state["num_players"] = len(game_state["players"])
+        if body is None:
+            conn.sendall((json.dumps({
+                "type": "error",
+                "message": "No hay espacio disponible para otro jugador."
+            }) + "\n").encode("utf-8"))
+            return
 
         print(f"[SERVER] Conexión desde {addr}, asignada a player {player_id}")
 
@@ -123,25 +170,32 @@ def handle_client(conn, addr):
         for line in conn_file:
             try:
                 msg = json.loads(line.strip())
+                if not isinstance(msg, dict):
+                    continue
                 action = msg.get("action")
                 with lock:
                     pdata = game_state["players"].get(player_id)
                     if not pdata or not pdata["alive"]:
                         continue
 
-                    if action == "start" and game_state["status"] == "waiting":
+                    if action == "start" and can_start_game():
+                        # Evita terminar una partida inmediatamente con un único jugador.
                         game_state["status"] = "running"
                         game_state["winner"] = None
                     elif action == "move":
                         newdir = msg.get("dir")
-                        opposite_dirs = {"UP": "DOWN", "DOWN": "UP", "LEFT": "RIGHT", "RIGHT": "LEFT"}
-                        if newdir and newdir != opposite_dirs.get(pdata["dir"]):
+                        opposite_dirs = {
+                            "UP": "DOWN", "DOWN": "UP",
+                            "LEFT": "RIGHT", "RIGHT": "LEFT"
+                        }
+                        if (isinstance(newdir, str) and newdir in opposite_dirs
+                                and newdir != opposite_dirs.get(pdata["dir"])):
                             pdata["dir"] = newdir
             except json.JSONDecodeError:
                 print(f"[SERVER] Error decodificando JSON de {addr}")
                 continue
 
-    except (ConnectionResetError, BrokenPipeError) as e:
+    except OSError as e:
         print(f"[SERVER] Conexión perdida con {addr}: {e}")
     finally:
         # Limpieza después de que el cliente se desconecta.
@@ -149,6 +203,8 @@ def handle_client(conn, addr):
             if player_id in game_state["players"]:
                 del game_state["players"][player_id]
                 game_state["num_players"] = len(game_state["players"])
+            if conn in clients:
+                clients.remove(conn)
         conn.close()
         print(f"[SERVER] Cliente {addr} (Player {player_id}) desconectado.")
         broadcast_state()
@@ -196,7 +252,9 @@ def game_loop():
                     for _ in range(ate_fruit["grow"] - 1):
                         pdata["body"].insert(0, head[:])
                     game_state["fruits"].remove(ate_fruit)
-                    game_state["fruits"].append(spawn_fruit())
+                    new_fruit = spawn_fruit()
+                    if new_fruit:
+                        game_state["fruits"].append(new_fruit)
                 else:
                     pdata["body"].pop()
 
@@ -221,14 +279,17 @@ def game_loop():
 def start_server():
     """Inicializa y ejecuta el servidor de juegos."""
     server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server_socket.bind((HOST, PORT))
     server_socket.listen()
-    print(f"[SERVER] Iniciado en {socket.gethostbyname(socket.gethostname())}:{PORT}")
+    print(f"[SERVER] Escuchando en todas las interfaces, puerto {PORT}.")
 
     # Generar frutas iniciales.
     with lock:
         for _ in range(5):
-            game_state["fruits"].append(spawn_fruit())
+            fruit = spawn_fruit()
+            if fruit:
+                game_state["fruits"].append(fruit)
 
     # Iniciar el bucle de juego en un hilo demonio.
     threading.Thread(target=game_loop, daemon=True).start()
